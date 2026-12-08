@@ -1,0 +1,21 @@
+# Rust
+core/target/
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.so
+
+# Arduino / editors
+*.bin
+*.elf
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+[package]
+name = "noor-core"
+version = "0.1.0"
+edition = "2021"
+description = "NOOR core logic: BLE packet parsing, filtering and alert rules"
+
+# No dependencies on purpose: keeps the Android library small and light.
+[dependencies]

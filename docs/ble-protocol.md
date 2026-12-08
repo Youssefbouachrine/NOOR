@@ -11,8 +11,9 @@ The phone connects to two BLE peripherals (ESP32), each advertising its own name
 |---|---|---|
 | Cane | `NOOR-CANE` | 1 ultrasonic sensor, vibration motor, backup buzzer |
 | Vest | `NOOR-VEST` | 3 ultrasonic sensors (left, center, right) |
+| Phone simulator | `NOOR-SIM` | Optional 2nd phone replacing cane + vest during testing |
 
-The phone is the BLE **central**. The ESP32s are **peripherals** that send data (notify).
+The phone is the BLE **central**. The ESP32s (or `NOOR-SIM`) are **peripherals** that send data (notify). The Android app should scan for the **NOOR service UUID** (or accept `NOOR-CANE`, `NOOR-VEST`, and `NOOR-SIM`) so switching between a phone simulator and real ESP32 hardware requires zero app changes.
 
 ## 2. GATT service
 
@@ -65,7 +66,7 @@ The vest sends its 3 sensors **in one notification of 12 bytes** (3 packets back
  left 150cm    center 50cm   right no echo
 ```
 
-The cane sends 1 packet (4 bytes). The Rust function `Reading::parse_many` accepts both.
+The cane sends 1 packet (4 bytes). The vest sends 3 packets (12 bytes). A phone simulator (`NOOR-SIM`) can send 4 bytes, 12 bytes, or all 4 sensors in 16 bytes. The Rust function `Reading::parse_many` accepts any non-empty multiple of 4 bytes.
 
 ### Timing
 

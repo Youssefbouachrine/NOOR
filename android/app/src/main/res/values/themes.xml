@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.NoorApp" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#FACC15</item>
+        <item name="colorOnPrimary">#111827</item>
+    </style>
+</resources>

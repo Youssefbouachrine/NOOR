@@ -5,6 +5,7 @@ core/target/
 android/.gradle/
 android/build/
 android/app/build/
+android/simulator/build/
 android/local.properties
 *.apk
 *.aab

@@ -6,5 +6,6 @@ pub mod alert;
 pub mod config;
 pub mod connection;
 pub mod engine;
+pub mod ffi;
 pub mod filter;
 pub mod packet;

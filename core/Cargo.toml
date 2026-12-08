@@ -4,5 +4,13 @@ version = "0.1.0"
 edition = "2021"
 description = "NOOR core logic: BLE packet parsing, filtering and alert rules"
 
-# No dependencies on purpose: keeps the Android library small and light.
+[lib]
+name = "noor_core"
+crate-type = ["rlib", "cdylib"]
+
+# No dependencies on purpose for core logic: keeps the library small and light.
 [dependencies]
+
+# JNI bindings are only compiled when building the Android .so library.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

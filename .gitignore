@@ -3,13 +3,17 @@ core/target/
 
 # Android
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
+android/app/.cxx/
 android/simulator/build/
+android/third_party/
 android/local.properties
 *.apk
 *.aab
 *.so
+*.gguf
 
 # Arduino / editors
 *.bin

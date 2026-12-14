@@ -1,3 +1,3 @@
--keep class com.noor.app.RustBridge {
+-keep class com.noor.app.SmolVlmEngine {
     native <methods>;
 }

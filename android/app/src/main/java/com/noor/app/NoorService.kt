@@ -15,20 +15,24 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import java.util.concurrent.Executors
 
 /**
- * Foreground service keeping BLE monitoring, Rust core evaluation, and TTS
- * running even when the screen turns off.
+ * Foreground service running the offline SmolVLM-500M pipeline:
+ * WiFi Camera JPEG -> llama.cpp (SmolVLM-500M) -> Headphone TTS.
  */
-class NoorService : Service(), BleManager.Listener {
+class NoorService : Service() {
 
     data class UiSnapshot(
-        val running: Boolean = false,
-        val rustLoaded: Boolean = RustBridge.isLibraryLoaded,
-        val rustError: String? = RustBridge.loadError,
-        val bleStatus: String = "Stopped",
-        val coreState: RustBridge.CoreState? = null,
-        val lastSpoken: String = ""
+        val autoRunning: Boolean = false,
+        val busy: Boolean = false,
+        val nativeReady: Boolean = SmolVlmEngine.isLibraryLoaded,
+        val nativeError: String? = SmolVlmEngine.loadError,
+        val modelLoaded: Boolean = false,
+        val modelStatus: String = "Model not loaded",
+        val cameraStatus: String = "Idle",
+        val lastDescription: String = "",
+        val lastLatencyMs: Long? = null
     )
 
     interface UiListener {
@@ -41,43 +45,49 @@ class NoorService : Service(), BleManager.Listener {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
 
-    private lateinit var rustBridge: RustBridge
+    private lateinit var vlm: SmolVlmEngine
     private lateinit var speaker: Speaker
-    private lateinit var bleManager: BleManager
 
     private var uiListener: UiListener? = null
+    @Volatile
     private var snapshot = UiSnapshot()
+    @Volatile
+    private var cameraUrl: String = DEFAULT_CAMERA_URL
 
-    private var lastAlertLevelSent: Int = -1
-    private var lastAlertSentAtMs: Long = 0L
-
-    private val tickRunnable = object : Runnable {
+    private val autoLoopRunnable = object : Runnable {
         override fun run() {
-            if (!snapshot.running) return
-            val nowMs = SystemClock.elapsedRealtime()
-            rustBridge.tick(nowMs)?.let { state ->
-                applyCoreState(state, nowMs)
+            if (!snapshot.autoRunning) return
+            worker.execute {
+                if (!snapshot.autoRunning) return@execute
+                runSingleInference()
+                if (snapshot.autoRunning) {
+                    mainHandler.postDelayed(this, AUTO_PAUSE_MS)
+                }
             }
-            mainHandler.postDelayed(this, TICK_INTERVAL_MS)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        rustBridge = RustBridge()
+        vlm = SmolVlmEngine(this).apply {
+            progressListener = { stage ->
+                updateSnapshot { it.copy(cameraStatus = stage) }
+            }
+        }
         speaker = Speaker(this)
-        bleManager = BleManager(this, this)
+        refreshModelFilesStatus()
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> startMonitoring()
+            ACTION_START_AUTO -> startAuto(cameraUrl)
             ACTION_STOP -> {
-                stopMonitoring()
+                stopAuto()
                 stopSelf()
             }
         }
@@ -85,9 +95,10 @@ class NoorService : Service(), BleManager.Listener {
     }
 
     override fun onDestroy() {
-        stopMonitoring()
+        stopAuto()
+        worker.shutdownNow()
         speaker.shutdown()
-        rustBridge.close()
+        vlm.close()
         super.onDestroy()
     }
 
@@ -102,104 +113,150 @@ class NoorService : Service(), BleManager.Listener {
 
     fun getLanguage(): Speaker.Language = speaker.language
 
-    fun startMonitoring() {
-        if (snapshot.running) return
+    fun getModelsDirPath(): String = vlm.modelsDir.absolutePath
 
-        val notification = buildNotification("Monitoring surroundings")
+    fun refreshModelFilesStatus() {
+        val (model, mmproj) = vlm.findModelFiles()
+        val msg = when {
+            !SmolVlmEngine.isLibraryLoaded ->
+                "Native lib missing (${SmolVlmEngine.loadError ?: "run setup-llama.ps1"})"
+            vlm.isModelLoaded -> "Ready: ${model?.name ?: "SmolVLM-500M"}"
+            model == null && mmproj == null -> "Missing model .gguf and mmproj .gguf"
+            model == null -> "Missing main .gguf (found ${mmproj?.name})"
+            mmproj == null -> "Missing mmproj .gguf (found ${model.name})"
+            else -> "Files ready (${model.name}). Tap Load Model."
+        }
+        updateSnapshot { it.copy(modelLoaded = vlm.isModelLoaded, modelStatus = msg) }
+    }
+
+    fun loadModelAsync() {
+        if (snapshot.busy) return
+        updateSnapshot { it.copy(busy = true, modelStatus = "Loading SmolVLM-500M...") }
+        worker.execute {
+            val res = vlm.loadDefaultModels()
+            res.onSuccess { msg ->
+                updateSnapshot {
+                    it.copy(busy = false, modelLoaded = true, modelStatus = msg)
+                }
+                speaker.speakStatus(
+                    when (speaker.language) {
+                        Speaker.Language.FRENCH -> "Modèle prêt"
+                        Speaker.Language.ARABIC -> "النموذج جاهز"
+                        Speaker.Language.ENGLISH -> "Model ready"
+                    }
+                )
+            }.onFailure { err ->
+                updateSnapshot {
+                    it.copy(
+                        busy = false,
+                        modelLoaded = false,
+                        modelStatus = err.message ?: "Load failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun describeOnce(url: String) {
+        cameraUrl = url
+        if (snapshot.busy) return
+        worker.execute { runSingleInference() }
+    }
+
+    fun startAuto(url: String) {
+        cameraUrl = url
+        if (snapshot.autoRunning) return
+
+        val notification = buildNotification("Watching WiFi camera")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        if (!rustBridge.isReady) {
-            snapshot = snapshot.copy(
-                running = false,
-                bleStatus = "Rust core not loaded: ${RustBridge.loadError ?: "missing libnoor_core.so"}"
-            )
-            emitSnapshot()
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-
-        rustBridge.reset()
-        lastAlertLevelSent = -1
-        lastAlertSentAtMs = 0L
-
-        snapshot = snapshot.copy(running = true, coreState = null)
-        bleManager.start()
-        mainHandler.post(tickRunnable)
-        emitSnapshot()
+        updateSnapshot { it.copy(autoRunning = true, cameraStatus = "Auto mode active") }
+        mainHandler.post(autoLoopRunnable)
     }
 
-    fun stopMonitoring() {
-        if (!snapshot.running) return
-        mainHandler.removeCallbacks(tickRunnable)
-        bleManager.sendAlertLevel(0)
-        bleManager.stop()
-        rustBridge.reset()
-        snapshot = snapshot.copy(running = false, bleStatus = "Stopped", coreState = null)
-        emitSnapshot()
+    fun stopAuto() {
+        mainHandler.removeCallbacks(autoLoopRunnable)
+        if (!snapshot.autoRunning) return
+        speaker.stopSpeaking()
+        updateSnapshot { it.copy(autoRunning = false, cameraStatus = "Stopped") }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     }
 
-    override fun onBleStatus(status: String) {
-        snapshot = snapshot.copy(bleStatus = status)
-        emitSnapshot()
-    }
-
-    override fun onSensorBytes(bytes: ByteArray) {
-        if (!snapshot.running) return
-        val nowMs = SystemClock.elapsedRealtime()
-        val state = rustBridge.onBytes(bytes, nowMs) ?: return
-        mainHandler.post {
-            if (snapshot.running) {
-                applyCoreState(state, nowMs)
+    private fun runSingleInference() {
+        if (!vlm.isModelLoaded) {
+            val res = vlm.loadDefaultModels()
+            if (res.isFailure) {
+                val msg = res.exceptionOrNull()?.message ?: "Model not loaded"
+                updateSnapshot { it.copy(busy = false, modelLoaded = false, modelStatus = msg) }
+                stopAutoOnError()
+                return
+            }
+            updateSnapshot {
+                it.copy(modelLoaded = true, modelStatus = res.getOrDefault("Model loaded"))
             }
         }
+
+        updateSnapshot { it.copy(busy = true, cameraStatus = "Grabbing frame...") }
+        val frameResult = CameraFrameGrabber.grabFrame(cameraUrl)
+        val jpegBytes = when (frameResult) {
+            is CameraFrameGrabber.Result.Ok -> frameResult.jpegBytes
+            is CameraFrameGrabber.Result.Error -> {
+                updateSnapshot {
+                    it.copy(busy = false, cameraStatus = "Camera error: ${frameResult.message}")
+                }
+                return
+            }
+        }
+
+        updateSnapshot {
+            it.copy(cameraStatus = "Analyzing (${jpegBytes.size / 1024} KB)...")
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val description = vlm.describeJpeg(jpegBytes, speaker.language)
+        val elapsedMs = SystemClock.elapsedRealtime() - t0
+
+        if (description.isNotEmpty()) {
+            speaker.speakScene(description)
+        }
+
+        updateSnapshot {
+            it.copy(
+                busy = false,
+                cameraStatus = "OK (${elapsedMs} ms)",
+                lastDescription = description.ifEmpty { "(empty response)" },
+                lastLatencyMs = elapsedMs
+            )
+        }
     }
 
-    private fun applyCoreState(state: RustBridge.CoreState, nowMs: Long) {
-        var spoken = snapshot.lastSpoken
-
-        for (event in state.events) {
-            spoken = speaker.speakEvent(event)
+    private fun stopAutoOnError() {
+        if (snapshot.autoRunning) {
+            mainHandler.post { stopAuto() }
         }
-        state.speech?.let { alert ->
-            spoken = speaker.speakAlert(alert)
-        }
-
-        val levelCode = state.caneAlert.code
-        val anyConnected = state.caneConnected || state.vestConnected
-        val keepaliveDue = anyConnected && (nowMs - lastAlertSentAtMs >= ALERT_KEEPALIVE_MS)
-        if (levelCode != lastAlertLevelSent || keepaliveDue) {
-            bleManager.sendAlertLevel(levelCode)
-            lastAlertLevelSent = levelCode
-            lastAlertSentAtMs = nowMs
-        }
-
-        snapshot = snapshot.copy(coreState = state, lastSpoken = spoken)
-        emitSnapshot()
     }
 
-    private fun emitSnapshot() {
-        uiListener?.onSnapshotChanged(snapshot)
+    private fun updateSnapshot(transform: (UiSnapshot) -> UiSnapshot) {
+        val next = transform(snapshot)
+        snapshot = next
+        mainHandler.post { uiListener?.onSnapshotChanged(next) }
     }
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "NOOR Obstacle Assistance",
+            "NOOR Vision Assistance",
             NotificationManager.IMPORTANCE_LOW
         )
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(channel)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -210,20 +267,20 @@ class NoorService : Service(), BleManager.Listener {
             PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("NOOR Active")
+            .setContentTitle("NOOR Vision Active")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .build()
     }
 
     companion object {
-        const val ACTION_START = "com.noor.app.START"
+        const val ACTION_START_AUTO = "com.noor.app.START_AUTO"
         const val ACTION_STOP = "com.noor.app.STOP"
-        private const val CHANNEL_ID = "noor_monitoring"
+        const val DEFAULT_CAMERA_URL = "http://192.168.4.1/capture"
+        private const val CHANNEL_ID = "noor_vision"
         private const val NOTIFICATION_ID = 1001
-        private const val TICK_INTERVAL_MS = 250L
-        private const val ALERT_KEEPALIVE_MS = 500L
+        private const val AUTO_PAUSE_MS = 1_000L
     }
 }

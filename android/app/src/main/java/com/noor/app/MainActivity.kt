@@ -1,39 +1,42 @@
 package com.noor.app
 
 import android.Manifest
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.OpenableColumns
+import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
+import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), NoorService.UiListener {
 
     private var service: NoorService? = null
     private var bound = false
     private var latestSnapshot = NoorService.UiSnapshot()
+    private val ioExecutor = Executors.newSingleThreadExecutor()
 
-    private lateinit var txtRustStatus: TextView
+    private lateinit var txtModelStatus: TextView
     private lateinit var btnStartStop: MaterialButton
-    private lateinit var txtBleStatus: TextView
-    private lateinit var cardAlert: MaterialCardView
-    private lateinit var txtAlertLevel: TextView
-    private lateinit var txtLastSpoken: TextView
-    private lateinit var txtCaneStatus: TextView
-    private lateinit var txtVestStatus: TextView
+    private lateinit var btnDescribeNow: MaterialButton
+    private lateinit var txtCameraStatus: TextView
+    private lateinit var txtLastDescription: TextView
+    private lateinit var editCameraUrl: EditText
+    private lateinit var btnImportModel: MaterialButton
+    private lateinit var btnLoadModel: MaterialButton
 
     private lateinit var btnLangFr: MaterialButton
     private lateinit var btnLangAr: MaterialButton
@@ -55,24 +58,17 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
         }
     }
 
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val bleGranted = results.entries
-            .filter { it.key != Manifest.permission.POST_NOTIFICATIONS }
-            .all { it.value }
-        if (bleGranted) {
-            checkBluetoothAndStart()
-        } else {
-            Toast.makeText(this, "Bluetooth permissions are required", Toast.LENGTH_LONG).show()
-        }
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        startAutoMode()
     }
 
-    private val enableBluetoothLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        if (isBluetoothEnabled()) {
-            startNoorService()
+    private val importGgufLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            copyModelFileFromUri(uri)
         }
     }
 
@@ -81,6 +77,7 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
         setContentView(R.layout.activity_main)
 
         bindViews()
+        loadSavedCameraUrl()
         setupClicks()
         renderSnapshot(latestSnapshot)
 
@@ -89,23 +86,25 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
     }
 
     override fun onDestroy() {
+        saveCameraUrl()
         service?.setUiListener(null)
         if (bound) {
             unbindService(serviceConnection)
             bound = false
         }
+        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
     private fun bindViews() {
-        txtRustStatus = findViewById(R.id.txtRustStatus)
+        txtModelStatus = findViewById(R.id.txtModelStatus)
         btnStartStop = findViewById(R.id.btnStartStop)
-        txtBleStatus = findViewById(R.id.txtBleStatus)
-        cardAlert = findViewById(R.id.cardAlert)
-        txtAlertLevel = findViewById(R.id.txtAlertLevel)
-        txtLastSpoken = findViewById(R.id.txtLastSpoken)
-        txtCaneStatus = findViewById(R.id.txtCaneStatus)
-        txtVestStatus = findViewById(R.id.txtVestStatus)
+        btnDescribeNow = findViewById(R.id.btnDescribeNow)
+        txtCameraStatus = findViewById(R.id.txtCameraStatus)
+        txtLastDescription = findViewById(R.id.txtLastDescription)
+        editCameraUrl = findViewById(R.id.editCameraUrl)
+        btnImportModel = findViewById(R.id.btnImportModel)
+        btnLoadModel = findViewById(R.id.btnLoadModel)
         btnLangFr = findViewById(R.id.btnLangFr)
         btnLangAr = findViewById(R.id.btnLangAr)
         btnLangEn = findViewById(R.id.btnLangEn)
@@ -113,11 +112,26 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
 
     private fun setupClicks() {
         btnStartStop.setOnClickListener {
-            if (latestSnapshot.running) {
-                service?.stopMonitoring()
+            saveCameraUrl()
+            if (latestSnapshot.autoRunning) {
+                service?.stopAuto()
             } else {
-                ensurePermissionsAndStart()
+                ensureNotificationPermissionThenStart()
             }
+        }
+
+        btnDescribeNow.setOnClickListener {
+            saveCameraUrl()
+            val url = editCameraUrl.text.toString().trim()
+            service?.describeOnce(url)
+        }
+
+        btnImportModel.setOnClickListener {
+            importGgufLauncher.launch(arrayOf("*/*"))
+        }
+
+        btnLoadModel.setOnClickListener {
+            service?.loadModelAsync()
         }
 
         btnLangFr.setOnClickListener { selectLanguage(Speaker.Language.FRENCH) }
@@ -147,48 +161,77 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
         }
     }
 
-    private fun ensurePermissionsAndStart() {
-        val perms = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            perms += Manifest.permission.BLUETOOTH_SCAN
-            perms += Manifest.permission.BLUETOOTH_CONNECT
+    private fun ensureNotificationPermissionThenStart() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            perms += Manifest.permission.BLUETOOTH
-            perms += Manifest.permission.BLUETOOTH_ADMIN
-            perms += Manifest.permission.ACCESS_FINE_LOCATION
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms += Manifest.permission.POST_NOTIFICATIONS
-        }
-
-        val missing = perms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isEmpty()) {
-            checkBluetoothAndStart()
-        } else {
-            permissionLauncher.launch(missing.toTypedArray())
+            startAutoMode()
         }
     }
 
-    private fun isBluetoothEnabled(): Boolean {
-        val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        return bm.adapter?.isEnabled == true
-    }
-
-    private fun checkBluetoothAndStart() {
-        if (!isBluetoothEnabled()) {
-            enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-            return
-        }
-        startNoorService()
-    }
-
-    private fun startNoorService() {
+    private fun startAutoMode() {
+        val url = editCameraUrl.text.toString().trim()
         val intent = Intent(this, NoorService::class.java).apply {
-            action = NoorService.ACTION_START
+            action = NoorService.ACTION_START_AUTO
         }
         ContextCompat.startForegroundService(this, intent)
+        service?.startAuto(url)
+    }
+
+    private fun copyModelFileFromUri(uri: Uri) {
+        val dirPath = service?.getModelsDirPath()
+        if (dirPath == null) {
+            Toast.makeText(this, "Service not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val fileName = queryDisplayName(uri) ?: "model_${System.currentTimeMillis()}.gguf"
+        if (!fileName.endsWith(".gguf", ignoreCase = true)) {
+            Toast.makeText(this, "Please select a .gguf file", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        Toast.makeText(this, "Copying $fileName...", Toast.LENGTH_SHORT).show()
+        ioExecutor.execute {
+            try {
+                val dest = File(dirPath, fileName)
+                contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                }
+                runOnUiThread {
+                    Toast.makeText(this, "Imported $fileName", Toast.LENGTH_SHORT).show()
+                    service?.refreshModelFilesStatus()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                return c.getString(0)
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun loadSavedCameraUrl() {
+        val prefs = getSharedPreferences("noor_prefs", Context.MODE_PRIVATE)
+        val saved = prefs.getString("camera_url", NoorService.DEFAULT_CAMERA_URL)
+        editCameraUrl.setText(saved)
+    }
+
+    private fun saveCameraUrl() {
+        val prefs = getSharedPreferences("noor_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putString("camera_url", editCameraUrl.text.toString().trim()).apply()
     }
 
     override fun onSnapshotChanged(snapshot: NoorService.UiSnapshot) {
@@ -197,48 +240,25 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
     }
 
     private fun renderSnapshot(s: NoorService.UiSnapshot) {
-        if (s.rustLoaded) {
-            txtRustStatus.text = "Rust Core (JNI): Ready"
-            txtRustStatus.setTextColor(Color.parseColor("#34D399"))
-        } else {
-            txtRustStatus.text = "Rust Core missing — run core/build-android.ps1 (${s.rustError ?: "not built"})"
-            txtRustStatus.setTextColor(Color.parseColor("#F87171"))
-        }
+        txtModelStatus.text = s.modelStatus
+        txtModelStatus.setTextColor(
+            when {
+                !s.nativeReady -> Color.parseColor("#F87171")
+                s.modelLoaded -> Color.parseColor("#34D399")
+                else -> Color.parseColor("#FBBF24")
+            }
+        )
 
-        btnStartStop.text = if (s.running) "STOP NOOR" else "START NOOR"
+        btnStartStop.text = if (s.autoRunning) "STOP AUTO" else "START AUTO"
         btnStartStop.setBackgroundColor(
-            if (s.running) Color.parseColor("#EF4444") else Color.parseColor("#FACC15")
+            if (s.autoRunning) Color.parseColor("#EF4444") else Color.parseColor("#FACC15")
         )
         btnStartStop.setTextColor(
-            if (s.running) Color.WHITE else Color.parseColor("#111827")
+            if (s.autoRunning) Color.WHITE else Color.parseColor("#111827")
         )
 
-        txtBleStatus.text = s.bleStatus
-
-        val core = s.coreState
-        val alert = core?.caneAlert ?: RustBridge.AlertLevel.NONE
-        txtAlertLevel.text = alert.name
-        val cardColor = when (alert) {
-            RustBridge.AlertLevel.NONE -> "#1F2937"
-            RustBridge.AlertLevel.INFO -> "#1E3A8A"
-            RustBridge.AlertLevel.WARNING -> "#92400E"
-            RustBridge.AlertLevel.URGENT -> "#991B1B"
-        }
-        cardAlert.setCardBackgroundColor(Color.parseColor(cardColor))
-
-        txtLastSpoken.text = if (s.lastSpoken.isBlank()) {
-            "Last voice alert: --"
-        } else {
-            "Last voice alert: ${s.lastSpoken}"
-        }
-
-        txtCaneStatus.text = formatDeviceLine("Cane", core?.caneConnected == true, core?.caneBattery)
-        txtVestStatus.text = formatDeviceLine("Vest", core?.vestConnected == true, core?.vestBattery)
-    }
-
-    private fun formatDeviceLine(name: String, connected: Boolean, battery: Int?): String {
-        if (!connected) return "$name: Disconnected"
-        val bat = battery?.let { " · Battery $it%" } ?: ""
-        return "$name: Connected$bat"
+        btnDescribeNow.isEnabled = !s.busy
+        txtCameraStatus.text = "Camera: ${s.cameraStatus}"
+        txtLastDescription.text = s.lastDescription.ifBlank { "--" }
     }
 }

@@ -38,25 +38,36 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
                     .build()
             )
             tts.language = language.locale
-            tts.setSpeechRate(1.08f)
+            tts.setSpeechRate(1.1f)
         }
     }
 
-    fun speakScene(text: String) {
-        val clean = text.trim()
-        if (!ready || clean.isEmpty()) return
-        if (language == Language.ARABIC && clean.none { it in '\u0600'..'\u06FF' }) {
-            tts.language = Locale.ENGLISH
-        } else {
-            tts.language = language.locale
+    fun formatDetections(
+        detections: List<YoloDetector.Detection>,
+        speakClearIfEmpty: Boolean
+    ): String {
+        if (detections.isEmpty()) {
+            if (!speakClearIfEmpty) return ""
+            return when (language) {
+                Language.FRENCH -> "Voie libre"
+                Language.ARABIC -> "الطريق خالٍ"
+                Language.ENGLISH -> "Path clear"
+            }
         }
-        tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "noor_scene_${System.nanoTime()}")
+
+        return detections.take(2).joinToString(". ") { det ->
+            val obj = CocoLabels.name(det.classId, language)
+            val dir = formatDirection(det.direction, language)
+            val prox = formatProximity(det.proximity, language)
+            if (prox.isEmpty()) "$obj $dir" else "$obj $dir, $prox"
+        }
     }
 
-    fun speakStatus(text: String) {
+    fun speakAlert(text: String) {
         val clean = text.trim()
         if (!ready || clean.isEmpty()) return
-        tts.speak(clean, TextToSpeech.QUEUE_ADD, null, "noor_status_${System.nanoTime()}")
+        tts.language = language.locale
+        tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "noor_det_${System.nanoTime()}")
     }
 
     fun stopSpeaking() {
@@ -69,4 +80,38 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
         tts.stop()
         tts.shutdown()
     }
+
+    private fun formatDirection(dir: YoloDetector.Direction, lang: Language): String =
+        when (lang) {
+            Language.FRENCH -> when (dir) {
+                YoloDetector.Direction.LEFT -> "à gauche"
+                YoloDetector.Direction.AHEAD -> "devant"
+                YoloDetector.Direction.RIGHT -> "à droite"
+            }
+            Language.ARABIC -> when (dir) {
+                YoloDetector.Direction.LEFT -> "يساراً"
+                YoloDetector.Direction.AHEAD -> "أمامك"
+                YoloDetector.Direction.RIGHT -> "يميناً"
+            }
+            Language.ENGLISH -> when (dir) {
+                YoloDetector.Direction.LEFT -> "on the left"
+                YoloDetector.Direction.AHEAD -> "ahead"
+                YoloDetector.Direction.RIGHT -> "on the right"
+            }
+        }
+
+    private fun formatProximity(prox: YoloDetector.Proximity, lang: Language): String =
+        when (prox) {
+            YoloDetector.Proximity.VERY_CLOSE -> when (lang) {
+                Language.FRENCH -> "très proche"
+                Language.ARABIC -> "قريب جداً"
+                Language.ENGLISH -> "very close"
+            }
+            YoloDetector.Proximity.NEAR -> when (lang) {
+                Language.FRENCH -> "proche"
+                Language.ARABIC -> "قريب"
+                Language.ENGLISH -> "near"
+            }
+            YoloDetector.Proximity.FAR -> ""
+        }
 }

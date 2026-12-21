@@ -12,26 +12,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "2.0-vlm"
-
-        ndk {
-            // SmolVLM-500M needs 64-bit ARM (or x86_64 for emulator)
-            abiFilters += listOf("arm64-v8a", "x86_64")
-        }
-
-        externalNativeBuild {
-            cmake {
-                arguments += listOf("-DANDROID_STL=c++_shared")
-                cppFlags += listOf("-std=c++17", "-O3")
-            }
-        }
-    }
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
+        versionName = "2.1-yolo"
     }
 
     buildTypes {
@@ -59,4 +40,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }

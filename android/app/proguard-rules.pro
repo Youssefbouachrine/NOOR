@@ -1,3 +1,1 @@
--keep class com.noor.app.SmolVlmEngine {
-    native <methods>;
-}
+# Keep NOOR Vision classes

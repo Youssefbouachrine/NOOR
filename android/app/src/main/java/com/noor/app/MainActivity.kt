@@ -7,27 +7,21 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
-import android.provider.OpenableColumns
 import android.widget.EditText
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
-import java.io.File
-import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), NoorService.UiListener {
 
     private var service: NoorService? = null
     private var bound = false
     private var latestSnapshot = NoorService.UiSnapshot()
-    private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var txtModelStatus: TextView
     private lateinit var btnStartStop: MaterialButton
@@ -35,8 +29,6 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
     private lateinit var txtCameraStatus: TextView
     private lateinit var txtLastDescription: TextView
     private lateinit var editCameraUrl: EditText
-    private lateinit var btnImportModel: MaterialButton
-    private lateinit var btnLoadModel: MaterialButton
 
     private lateinit var btnLangFr: MaterialButton
     private lateinit var btnLangAr: MaterialButton
@@ -64,14 +56,6 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
         startAutoMode()
     }
 
-    private val importGgufLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            copyModelFileFromUri(uri)
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -92,7 +76,6 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
             unbindService(serviceConnection)
             bound = false
         }
-        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -103,8 +86,6 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
         txtCameraStatus = findViewById(R.id.txtCameraStatus)
         txtLastDescription = findViewById(R.id.txtLastDescription)
         editCameraUrl = findViewById(R.id.editCameraUrl)
-        btnImportModel = findViewById(R.id.btnImportModel)
-        btnLoadModel = findViewById(R.id.btnLoadModel)
         btnLangFr = findViewById(R.id.btnLangFr)
         btnLangAr = findViewById(R.id.btnLangAr)
         btnLangEn = findViewById(R.id.btnLangEn)
@@ -124,14 +105,6 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
             saveCameraUrl()
             val url = editCameraUrl.text.toString().trim()
             service?.describeOnce(url)
-        }
-
-        btnImportModel.setOnClickListener {
-            importGgufLauncher.launch(arrayOf("*/*"))
-        }
-
-        btnLoadModel.setOnClickListener {
-            service?.loadModelAsync()
         }
 
         btnLangFr.setOnClickListener { selectLanguage(Speaker.Language.FRENCH) }
@@ -181,48 +154,6 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
         service?.startAuto(url)
     }
 
-    private fun copyModelFileFromUri(uri: Uri) {
-        val dirPath = service?.getModelsDirPath()
-        if (dirPath == null) {
-            Toast.makeText(this, "Service not ready yet", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val fileName = queryDisplayName(uri) ?: "model_${System.currentTimeMillis()}.gguf"
-        if (!fileName.endsWith(".gguf", ignoreCase = true)) {
-            Toast.makeText(this, "Please select a .gguf file", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        Toast.makeText(this, "Copying $fileName...", Toast.LENGTH_SHORT).show()
-        ioExecutor.execute {
-            try {
-                val dest = File(dirPath, fileName)
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 64 * 1024)
-                    }
-                }
-                runOnUiThread {
-                    Toast.makeText(this, "Imported $fileName", Toast.LENGTH_SHORT).show()
-                    service?.refreshModelFilesStatus()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                return c.getString(0)
-            }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')
-    }
-
     private fun loadSavedCameraUrl() {
         val prefs = getSharedPreferences("noor_prefs", Context.MODE_PRIVATE)
         val saved = prefs.getString("camera_url", NoorService.DEFAULT_CAMERA_URL)
@@ -242,11 +173,7 @@ class MainActivity : AppCompatActivity(), NoorService.UiListener {
     private fun renderSnapshot(s: NoorService.UiSnapshot) {
         txtModelStatus.text = s.modelStatus
         txtModelStatus.setTextColor(
-            when {
-                !s.nativeReady -> Color.parseColor("#F87171")
-                s.modelLoaded -> Color.parseColor("#34D399")
-                else -> Color.parseColor("#FBBF24")
-            }
+            if (s.modelLoaded) Color.parseColor("#34D399") else Color.parseColor("#F87171")
         )
 
         btnStartStop.text = if (s.autoRunning) "STOP AUTO" else "START AUTO"
